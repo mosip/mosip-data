@@ -1,0 +1,136 @@
+name: xlsx to csv commit
+
+# Step 2 of 2. Runs after "xlsx to csv conversion" and commits the converted
+# CSV files to the PR branch (fork or same-repo) or to the manually selected
+# branch.
+#
+# Security: this workflow runs the copy on the default branch and has
+# ACTION_PAT. It never checks out or executes code from the PR. The artifact
+# is treated as untrusted data: only plain *.csv files whose names match an
+# xlsx file in the target branch are copied. The target repository and branch
+# come from the workflow_run event, never from the artifact.
+on:
+  # Intended split-workflow pattern (see header): no PR code runs here.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ["xlsx to csv conversion"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: xlsx-to-csv-commit-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  commit_csv:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # download the artifact from the conversion run
+    env:
+      BASE_REPO: ${{ github.repository }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_EVENT: ${{ github.event.workflow_run.event }}
+      CSV_DIR: mosip_master_csv/csv
+      XLSX_DIR: mosip_master/xlsx
+      # Relative to the job workspace, which starts empty (no checkout here).
+      ARTIFACT_DIR: converted-csv
+      WORK_DIR: target
+    steps:
+      - name: Check target repository and branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "$HEAD_BRANCH" >/dev/null || { echo "::error::Invalid branch name"; exit 1; }
+          if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            if [ "$RUN_EVENT" != "pull_request" ]; then
+              echo "::error::Only pull_request runs may target a fork"; exit 1
+            fi
+            parent=$(gh api "repos/$HEAD_REPO" --jq '.parent.full_name // ""')
+            if [ "$parent" != "$BASE_REPO" ]; then
+              echo "::error::$HEAD_REPO is not a fork of $BASE_REPO"; exit 1
+            fi
+          fi
+          echo "Target: $HEAD_REPO branch $HEAD_BRANCH at $HEAD_SHA ($RUN_EVENT)"
+
+      - name: Download converted CSV files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: converted-csv
+          path: converted-csv
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Clone target branch
+        env:
+          ACTION_PAT: ${{ secrets.ACTION_PAT }}
+          # Don't fetch Git LFS objects: the branch may come from a fork, and
+          # its .lfsconfig could point LFS at another server.
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          # The token is read from the environment by the credential helper,
+          # so it is never placed on a command line or in .git/config. The
+          # helper is scoped to https://github.com, so the token is never
+          # given to any other host.
+          git -c credential.https://github.com.helper='!f() { echo username=x-access-token; echo "password=$ACTION_PAT"; }; f' \
+            clone --quiet --depth 1 --branch "$HEAD_BRANCH" --no-tags \
+            "https://github.com/$HEAD_REPO.git" "$WORK_DIR"
+          actual=$(git -C "$WORK_DIR" rev-parse HEAD)
+          if [ "$actual" != "$HEAD_SHA" ]; then
+            echo "Branch moved from $HEAD_SHA to $actual; a newer run will commit the CSV files."
+            echo "SKIP_COMMIT=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Validate and copy CSV files
+        if: env.SKIP_COMMIT != 'true'
+        run: |
+          set -euo pipefail
+          # Every artifact entry must be a regular file named <xlsx name>.csv.
+          find "$ARTIFACT_DIR" -mindepth 1 | while IFS= read -r entry; do
+            name=${entry#"$ARTIFACT_DIR"/}
+            if [ ! -f "$entry" ] || [ -L "$entry" ] || [[ ! "$name" =~ ^[A-Za-z0-9_.-]+\.csv$ ]]; then
+              echo "::error::Unexpected artifact entry: $name"; exit 1
+            fi
+            if [ ! -f "$WORK_DIR/$XLSX_DIR/${name%.csv}.xlsx" ]; then
+              echo "::error::No matching xlsx for $name"; exit 1
+            fi
+          done
+          rm -rf "${WORK_DIR:?}/$CSV_DIR"
+          mkdir -p "$WORK_DIR/$CSV_DIR"
+          cp -- "$ARTIFACT_DIR"/*.csv "$WORK_DIR/$CSV_DIR/"
+
+      - name: Commit and push CSV files
+        if: env.SKIP_COMMIT != 'true'
+        env:
+          ACTION_PAT: ${{ secrets.ACTION_PAT }}
+          GIT_LFS_SKIP_SMUDGE: "1"
+          GIT_LFS_SKIP_PUSH: "1"
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          if [ -z "$(git status --porcelain -- "$CSV_DIR")" ]; then
+            echo "CSV files are already up to date."
+            exit 0
+          fi
+          git status --short -- "$CSV_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$CSV_DIR"
+          git commit --quiet -s -m "Added converted CSV files"
+          # shellcheck disable=SC2016
+          # No hooks (such as an LFS pre-push hook) run, and the token goes to github.com only.
+          if ! git -c core.hooksPath=/dev/null \
+               -c credential.https://github.com.helper='!f() { echo username=x-access-token; echo "password=$ACTION_PAT"; }; f' \
+               push --quiet origin "HEAD:refs/heads/$HEAD_BRANCH"; then
+            echo "::error::Push failed. For fork PRs, enable 'Allow edits by maintainers' on the PR, or commit the files from the 'converted-csv' artifact."
+            exit 1
+          fi
+          echo "Pushed converted CSV files to $HEAD_REPO:$HEAD_BRANCH"

@@ -1,80 +1,56 @@
 name: xlsx to csv conversion
+
+# Step 1 of 2. Converts mosip_master/xlsx/*.xlsx to CSV and uploads the result
+# as an artifact. Runs on pull_request (not pull_request_target), so PRs from
+# forks get a read-only token and no repository secrets.
+# The commit/push is done by xlsx-to-csv-commit.yml (workflow_run), which never
+# runs code from the PR.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
+    paths:
+      - '**.xlsx'
   workflow_dispatch:
-    inputs:
-      message:
-        description: 'Message for manually triggering'
-        required: false
-        default: 'Triggered for Updates'
-        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xlsx-to-csv-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   convert_xlsx_to_csv:
     runs-on: ubuntu-latest
+    env:
+      XLSX_DIR: mosip_master/xlsx
     steps:
-    - name: Check for xlsx changes
-      id: check_xlsx
-      run: |
-        PR_NUMBER=${{ github.event.number }}
-        FILES=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-          -H "Accept: application/vnd.github.v3+json" \
-          "https://api.github.com/repos/${{ github.repository }}/pulls/$PR_NUMBER/files")
-        XLSX_CHANGED=$(echo "$FILES" | jq '[.[].filename | select(endswith(".xlsx"))] | length')
-        echo "xlsx_changed=$XLSX_CHANGED" >> $GITHUB_OUTPUT
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
-    - name: Skip if no xlsx changes
-      if: steps.check_xlsx.outputs.xlsx_changed == '0' && github.event_name != 'workflow_dispatch'
-      run: |
-        echo "No xlsx files changed. Skipping workflow."
-        exit 0
+      - name: Install xlsx2csv
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xlsx2csv
 
-    - name: Clone the repository
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: |
-        git clone -b ${{ github.event.pull_request.head.ref }} https://github.com/${{ github.event.pull_request.head.repo.full_name }}.git
+      - name: Convert all XLSX to CSV
+        env:
+          OUT_DIR: ${{ runner.temp }}/converted-csv
+        run: |
+          mkdir -p "$OUT_DIR"
+          for xlsx_file in "$XLSX_DIR"/*.xlsx; do
+            csv_file="$OUT_DIR/$(basename "${xlsx_file%.xlsx}.csv")"
+            xlsx2csv --include-hidden-rows "$xlsx_file" > "$csv_file"
+            echo "Converted $xlsx_file to $csv_file"
+          done
 
-    - name: Get author email
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: |
-        PR_NUMBER=${{ github.event.number }}
-        commits=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-          -H "Accept: application/vnd.github.v3+json" \
-          "https://api.github.com/repos/${{ github.repository }}/pulls/$PR_NUMBER/commits")
-        email=$(echo "$commits" | jq -r '.[0].commit.author.email // "${{ github.event.pull_request.user.login }}@users.noreply.github.com"')
-        echo "author_email=$email" >> $GITHUB_ENV
-
-    - name: Set up Git identity
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: |
-        git config --global user.name "${{ github.event.pull_request.user.login }}"
-        git config --global user.email "${{ env.author_email }}"
-
-    - name: Install xlsx2csv
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: sudo apt-get install -y xlsx2csv
-
-    - name: Create output directory
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: |
-        rm -rf mosip-data/mosip_master_csv/csv
-        mkdir -p mosip-data/mosip_master_csv/csv
-
-    - name: Convert all XLSX to CSV
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: |
-        for xlsx_file in mosip-data/mosip_master/xlsx/*.xlsx; do
-          csv_file="mosip-data/mosip_master_csv/csv/$(basename "${xlsx_file%.xlsx}.csv")"
-          xlsx2csv "$xlsx_file" > "$csv_file"
-          echo "Converted $xlsx_file to $csv_file"
-        done
-
-    - name: Commit and push changes
-      if: steps.check_xlsx.outputs.xlsx_changed != '0' || github.event_name == 'workflow_dispatch'
-      run: |
-        cd mosip-data
-        git branch
-        git add .
-        git commit -s -m "Added converted CSV files" || echo "No changes to commit"
-        git push "https://x-access-token:${{ secrets.ACTION_PAT }}@github.com/${{ github.event.pull_request.head.repo.full_name }}.git" HEAD:${{ github.event.pull_request.head.ref }}
+      - name: Upload converted CSV files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: converted-csv
+          path: ${{ runner.temp }}/converted-csv/
+          if-no-files-found: error
+          retention-days: 3
